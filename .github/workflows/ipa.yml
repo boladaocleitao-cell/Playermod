@@ -1,0 +1,37 @@
+name: Gerar IPA
+on: [workflow_dispatch]
+jobs:
+  ipa:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extrair o projeto
+        run: unzip -o BitMod.zip -d work
+      - name: Ferramentas
+        run: |
+          brew install xcodegen
+          xcodebuild -downloadComponent MetalToolchain || true
+      - name: Compilar
+        run: |
+          cd work/BitMod
+          xcodegen generate
+          set -o pipefail
+          xcodebuild -project BitMod.xcodeproj -scheme BitMod -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+      - name: Empacotar
+        run: |
+          mkdir Payload
+          cp -R work/BitMod/build/Build/Products/Release-iphoneos/BitMod.app Payload/
+          zip -qr BitMod.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BitMod-ipa
+          path: BitMod.ipa
+      - name: Mostrar erros
+        if: failure()
+        run: |
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:" build.log | sort -u | head -40 >> "$GITHUB_STEP_SUMMARY" || tail -40 build.log >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
