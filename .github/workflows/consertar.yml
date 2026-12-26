@@ -1,0 +1,46 @@
+name: Consertar IPA
+on: [workflow_dispatch]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  consertar:
+    runs-on: macos-latest
+    steps:
+      - name: Baixar o último IPA gerado
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh run list -R "$GITHUB_REPOSITORY" -w "BitChord Mod" -s success -L 1 --json databaseId -q '.[0].databaseId')
+          gh run download "$id" -R "$GITHUB_REPOSITORY" -n BitChord-mod-ipa -D entrada
+      - name: Consertar
+        run: |
+          set -euo pipefail
+          unzip -q entrada/*.ipa -d x
+          app=x/Payload/BitChord.app
+          # O widget pede uma permissão que o certificado pode não ter.
+          rm -rf "$app/PlugIns" "$app/_CodeSignature"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          shopt -s nullglob
+          for fw in "$app"/Frameworks/*.framework; do
+            bin="$fw/$(basename "$fw" .framework)"
+            tipo=$([[ -f "$bin" ]] && file -b "$bin" || echo "sem executavel")
+            echo "$(basename "$fw"): $tipo" >> "$GITHUB_STEP_SUMMARY"
+            # Só bibliotecas dinâmicas podem ficar dentro do app; as estáticas
+            # já estão ligadas no executável principal.
+            if [[ "$tipo" != *"dynamically linked"* ]]; then
+              rm -rf "$fw"
+              echo "  removido" >> "$GITHUB_STEP_SUMMARY"
+            else
+              codesign -f -s - --timestamp=none "$fw"
+            fi
+          done
+          for lib in "$app"/Frameworks/*.dylib; do codesign -f -s - --timestamp=none "$lib"; done
+          codesign -f -s - --timestamp=none "$app"
+          codesign --verify --deep --strict "$app"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          (cd x && zip -qry ../BitChord-consertado.ipa Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BitChord-consertado
+          path: BitChord-consertado.ipa
