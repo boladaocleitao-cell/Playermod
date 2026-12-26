@@ -1,0 +1,399 @@
+diff --git a/AppleApp/Sources/PlaybackSession/PlaybackController+AutomixState.swift b/AppleApp/Sources/PlaybackSession/PlaybackController+AutomixState.swift
+index 6200dd8..61e4087 100644
+--- a/AppleApp/Sources/PlaybackSession/PlaybackController+AutomixState.swift
++++ b/AppleApp/Sources/PlaybackSession/PlaybackController+AutomixState.swift
+@@ -63,6 +63,7 @@ extension PlaybackController {
+         smartTransitionWindow = nil
+         guard let plan = pendingAutomixPlan, Self.isRealMix(plan) else {
+             smartMixInProgress = false
++            mixedInEntryID = nil
+             mixFadeUntil = nil
+             pendingAutomixPlan = nil
+             analysisTier = nil
+@@ -74,6 +75,7 @@ extension PlaybackController {
+         // first.
+         mixViewBlendStarted(plan: plan)
+         smartMixInProgress = true
++        mixedInEntryID = current?.id
+         let fade = plan.fadeSeconds > 0 ? plan.fadeSeconds : 6
+         mixFadeUntil = Date().addingTimeInterval(fade)
+         pendingAutomixPlan = nil
+diff --git a/AppleApp/Sources/PlaybackSession/PlaybackController+Loading.swift b/AppleApp/Sources/PlaybackSession/PlaybackController+Loading.swift
+index 4c5de41..83729b6 100644
+--- a/AppleApp/Sources/PlaybackSession/PlaybackController+Loading.swift
++++ b/AppleApp/Sources/PlaybackSession/PlaybackController+Loading.swift
+@@ -75,6 +75,7 @@ extension PlaybackController {
+         upgradeFor = nil
+         racingLossless = false
+         smartMixInProgress = false
++        mixedInEntryID = nil
+         smartTransitionWindow = nil
+         pendingAutomixPlan = nil
+         mixFadeUntil = nil
+diff --git a/AppleApp/Sources/PlaybackSession/PlaybackController+QualityUpgrade.swift b/AppleApp/Sources/PlaybackSession/PlaybackController+QualityUpgrade.swift
+index 11394cf..19ea2f5 100644
+--- a/AppleApp/Sources/PlaybackSession/PlaybackController+QualityUpgrade.swift
++++ b/AppleApp/Sources/PlaybackSession/PlaybackController+QualityUpgrade.swift
+@@ -124,6 +124,10 @@ extension PlaybackController {
+     }
+ 
+     func lookForBetterCopy(_ entry: QueueEntry, codec: String, kbps: UInt32) {
++        if entry.id == mixedInEntryID {
++            racingLossless = false
++            return
++        }
+         guard NetworkQuality.shared.connected, !OfflinePlaybackPolicy.isEnabled else { return }
+         guard !entry.isLocal, entry.source.hasPrefix("yt:") else { return }
+         let mediaId = entry.id
+@@ -489,6 +493,7 @@ extension PlaybackController {
+             guard self.playGeneration == generation, PageSession.generation() == accountGeneration,
+                   self.current?.id == mediaId,
+                   !stream.format.lossless || PlaybackCodecCapabilities.shared.allowLosslessSources else { return nil }
++            guard self.mixedInEntryID != mediaId else { return nil }
+             let planned = self.pendingAutomixPlan?.fadeSeconds ?? 0
+             // No plan yet still means a blend is coming. Eight seconds is the
+             // plain-crossfade floor, and a swap inside that window is the cut.
+@@ -548,7 +553,7 @@ extension PlaybackController {
+         let again = await MainActor.run { () -> (Double, Bool, Double?, String?)? in
+             guard self.playGeneration == generation, PageSession.generation() == accountGeneration,
+                   self.current?.id == mediaId else { return nil }
+-            if self.smartMixInProgress { return nil }
++            if self.smartMixInProgress || self.mixedInEntryID == mediaId { return nil }
+             return (
+                 self.position, self.isPlaying, self.currentLoudnessDb,
+                 self.loadedSourcePath
+diff --git a/AppleApp/Sources/PlaybackSession/PlaybackController+Ticks.swift b/AppleApp/Sources/PlaybackSession/PlaybackController+Ticks.swift
+index 3ef365a..0ef8247 100644
+--- a/AppleApp/Sources/PlaybackSession/PlaybackController+Ticks.swift
++++ b/AppleApp/Sources/PlaybackSession/PlaybackController+Ticks.swift
+@@ -36,11 +36,8 @@ extension PlaybackController {
+     private func finishSmartMix() {
+         smartMixInProgress = false
+         mixFadeUntil = nil
+-        // An upgrade that arrived during the ramp was shelved so it would
+-        // not cut the blend. The new song is on its own now.
+-        if let entry = current, QualityUpgrade.shelvedFor(entry.id) != nil {
+-            lookForBetterCopy(entry, codec: "", kbps: nerd?.kbps ?? 0)
+-        }
++        // Mod: nada de trocar a cópia aqui. A troca no fim do blend era o
++        // momento em que a música parecia parar e voltar.
+     }
+ 
+     func tickHistory() {
+diff --git a/AppleApp/Sources/PlaybackSession/PlaybackController.swift b/AppleApp/Sources/PlaybackSession/PlaybackController.swift
+index 8a46ad9..7e9426e 100644
+--- a/AppleApp/Sources/PlaybackSession/PlaybackController.swift
++++ b/AppleApp/Sources/PlaybackSession/PlaybackController.swift
+@@ -604,6 +604,9 @@ final class PlaybackController {
+     var upgradeFor: String?
+     @ObservationIgnored var qualityUpgradeTask: Task<Void, Never>?
+     var mixFadeUntil: Date?
++    /// Mod: faixa que entrou por Automix. A cópia dela não é trocada no meio
++    /// da música (a troca logo depois da mixagem era ouvida como um corte).
++    @ObservationIgnored var mixedInEntryID: String?
+ 
+     /// Id the engine currently has loaded — nil after a cold restore until Play.
+     var dolbyRenderer: AppleDolbyRenderer?
+diff --git a/AppleApp/Sources/UI/NowPlaying/LiquidGlass.metal b/AppleApp/Sources/UI/NowPlaying/LiquidGlass.metal
+new file mode 100644
+index 0000000..5dcf76b
+--- /dev/null
++++ b/AppleApp/Sources/UI/NowPlaying/LiquidGlass.metal
+@@ -0,0 +1,109 @@
++#include <metal_stdlib>
++#include <SwiftUI/SwiftUI_Metal.h>
++using namespace metal;
++
++// Vidro líquido. t em segundos; 2.3 = capa parada.
++// A camada é a capa (lado c) com uma margem pad em volta, onde o anel é desenhado.
++
++static float rbox(float2 p, float h, float r) {
++    float2 q = abs(p) - h + r;
++    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
++}
++
++// Interpola entre pontos (tempo, valor) em ordem crescente de tempo.
++static float key(float t, constant float2 *k, int n) {
++    if (t <= k[0].x) return k[0].y;
++    for (int i = 1; i < n; i++) {
++        if (t <= k[i].x) return mix(k[i-1].y, k[i].y, (t - k[i-1].x) / (k[i].x - k[i-1].x));
++    }
++    return k[n-1].y;
++}
++
++constant float2 kSize[6]   = {{0,.40},{.1,.55},{.3,.66},{.5,.81},{.9,.93},{1.15,1}};
++constant float2 kCorner[5] = {{0,1},{.25,.85},{.5,.58},{.7,.36},{1.1,.141}};
++constant float2 kWobble[5] = {{.3,1},{.6,.55},{1.0,.2},{1.5,0},{3,0}};
++constant float2 kLens[4]   = {{0,1},{.3,.8},{.6,.3},{1.0,0}};
++constant float2 kGlow[7]   = {{0,.3},{.4,.8},{.6,1},{1.0,.75},{1.5,.35},{2.2,0},{3,0}};
++constant float2 kVis[4]    = {{0,0},{.1,.5},{.3,.85},{.45,1}};
++constant float2 kRing[6]   = {{0,.55},{.1,.72},{.4,.94},{.6,1.11},{.9,1.34},{1.3,1.55}};
++constant float2 kRingR[4]  = {{0,1},{.3,.85},{.6,.55},{1.1,.4}};
++constant float2 kRingA[5]  = {{0,0},{.1,.85},{.6,.9},{.9,.6},{1.3,0}};
++
++// Lê a capa em coordenadas próprias, espelhando fora das bordas.
++static float3 art(SwiftUI::Layer layer, float2 q, float c, float pad) {
++    float2 m = fmod(q, 2.0 * c);
++    m = m + select(float2(0.0), float2(2.0 * c), m < 0.0);
++    m = select(m, 2.0 * c - m, m > c);
++    m = clamp(m, float2(0.75), float2(c - 0.75));
++    half4 s = layer.sample(m + pad);
++    return float3(s.rgb);
++}
++
++static float4 over(float4 base, float3 color, float a) {
++    return float4(color * a, a) + base * (1.0 - a);
++}
++
++[[ stitchable ]] half4 liquidGlass(float2 position, SwiftUI::Layer layer,
++                                   float c, float pad, float t) {
++    if (t >= 2.3) { return layer.sample(position); }
++
++    float H = c * 0.5;
++    float2 p = position - (pad + H);
++    float h = H * key(t, kSize, 6);
++    float r = h * key(t, kCorner, 5);
++    float wob = key(t, kWobble, 5);
++    float lens = key(t, kLens, 4);
++    float glow = key(t, kGlow, 7);
++
++    float a = atan2(p.y, p.x);
++    float wave = sin(a*3 + t*11) + 0.6*sin(a*5 - t*15) + 0.35*sin(a*8 + t*9);
++    float d = rbox(p, h, r) + wave * H * 0.034 * wob * smoothstep(0.0, 0.1, length(p) / H);
++
++    float2 n = float2(rbox(p + float2(1,0), h, r) - rbox(p - float2(1,0), h, r),
++                      rbox(p + float2(0,1), h, r) - rbox(p - float2(0,1), h, r));
++    n /= length(n) + 0.00001;
++
++    float depth = max(-d, 0.0);
++    float rim = clamp(1.0 - depth / (H * 0.24), 0.0, 1.0);
++    float low = 0.45 + 0.55 * smoothstep(-0.3, 0.9, (p.y - 0.35 * p.x) / H);
++
++    float nr = clamp(length(p) / h, 0.0, 1.2);
++    float fish = 1.0 + lens * (1.05 * nr*nr*nr*nr - 0.18);
++    float push = rim * rim * H * 0.30 * glow * low;
++    float ripple = sin(a*9 + t*13) * rim * H * 0.03 * wob;
++    float2 q = p * (H / h) * fish - n * (push + ripple) + H;
++    float split = pow(rim, 1.5) * H * 0.11 * glow * low;
++
++    float3 col = float3(art(layer, q + n*split, c, pad).r,
++                        art(layer, q, c, pad).g,
++                        art(layer, q - n*split, c, pad).b);
++
++    float3 hue = 0.62 + 0.38 * cos(a*2 + t*3 + depth*0.09 + float3(0.0, 2.1, 4.2));
++    float line0 = (depth - H*0.03) / (H*0.018);
++    float light = (pow(rim, 2.4) * 1.25 * low + exp(-line0*line0) * 0.55) * glow;
++    float warmMix = smoothstep(0.0, 1.0, (p.y - p.x) / H) * smoothstep(0.5, 1.0, rim) * 0.7;
++    float3 tint = mix(hue * 0.55 + 0.45, float3(1.0, 0.95, 0.45), warmMix) * light;
++    col = 1.0 - (1.0 - col) * (1.0 - clamp(tint, 0.0, 1.0));
++
++    float inside = 1.0 - smoothstep(-1.0, 1.0, d);
++    float alpha = inside * key(t, kVis, 4);
++    float4 out = float4(col * alpha, alpha);
++
++    float s0 = (d - H*0.05) / (H*0.08);
++    if (d > 0) { out = over(out, float3(0.0), exp(-s0*s0) * 0.28 * glow); }
++
++    // Anel de vidro que se expande.
++    float rh = H * key(t, kRing, 6);
++    float rr = rh * key(t, kRingR, 4);
++    float ra = key(t, kRingA, 5);
++    float rd = rbox(p, rh, rr) + (sin(a*3 - t*9) + 0.5*sin(a*5 + t*12)) * H * 0.022 * wob;
++    float v = (rd + H*0.075) / (H*0.06);
++    float b = (rd + H*0.015) / (H*0.035);
++    float l = rd / (H*0.011);
++    float3 lc = mix(float3(1.0, 0.86, 0.93), float3(1.0, 0.62, 0.36),
++                    smoothstep(-0.6, 0.9, (p.y - p.x) / (rh + 1.0)));
++    out = over(out, float3(0.0), exp(-v*v) * 0.30 * ra * (1.0 - inside));
++    out = over(out, float3(1.0), exp(-b*b) * 0.14 * ra * (1.0 - inside * 0.7));
++    out = over(out, lc, exp(-l*l) * 0.85 * ra);
++    return half4(out);
++}
+diff --git a/AppleApp/Sources/UI/NowPlaying/ModCoverEffects.swift b/AppleApp/Sources/UI/NowPlaying/ModCoverEffects.swift
+new file mode 100644
+index 0000000..5551c0d
+--- /dev/null
++++ b/AppleApp/Sources/UI/NowPlaying/ModCoverEffects.swift
+@@ -0,0 +1,162 @@
++import SwiftUI
++import BitChordShared
++#if os(iOS)
++import UIKit
++#else
++import AppKit
++#endif
++
++// Mod: vidro líquido na capa e as duas capas lado a lado durante o Automix.
++
++struct ModCoverEffects: ViewModifier {
++    /// Folga em volta da capa (a capa grande de tela cheia usa uma margem).
++    var inset: CGFloat = 0
++    /// Falso quando um vídeo ocupa o lugar da capa.
++    var enabled = true
++
++    @Environment(PlaybackController.self) private var controller: PlaybackController?
++    @Environment(\.accessibilityReduceMotion) private var reduceMotion
++    @State private var blend = ArtworkBlendModel()
++    @State private var glass: PlatformImage?
++    @State private var glassStart: Date?
++
++    private static let glassLength = 2.3
++
++    private var pair: (out: QueueEntry, next: QueueEntry, progress: Double)? {
++        guard enabled, let controller, controller.smartMixInProgress,
++              let out = controller.mixViewSession.runningOutgoingEntry,
++              let next = controller.current, out.id != next.id,
++              let progress = blend.progress
++        else { return nil }
++        return (out, next, progress)
++    }
++
++    func body(content: Content) -> some View {
++        content
++            .opacity(pair != nil || glassStart != nil ? 0 : 1)
++            .overlay {
++                GeometryReader { geo in
++                    let side = max(1, min(geo.size.width, geo.size.height) - inset * 2)
++                    ZStack {
++                        if let shown = pair {
++                            MixPair(outgoing: shown.out, incoming: shown.next,
++                                    progress: shown.progress, side: side)
++                        } else if let image = glass, let start = glassStart {
++                            glassCover(image, start: start, side: side)
++                        }
++                    }
++                    .frame(width: geo.size.width, height: geo.size.height)
++                }
++                .allowsHitTesting(false)
++            }
++            .artworkBlendWiring(controller: controller, model: blend)
++            .task(id: controller?.current?.id) { await reveal() }
++    }
++
++    private func glassCover(_ image: PlatformImage, start: Date, side: CGFloat) -> some View {
++        let pad = (side * 0.22).rounded()
++        return TimelineView(.animation) { timeline in
++            let t = min(Self.glassLength, max(0, timeline.date.timeIntervalSince(start)))
++            picture(image)
++                .resizable()
++                .scaledToFill()
++                .frame(width: side, height: side)
++                .clipShape(RoundedRectangle(cornerRadius: side * 0.07))
++                .padding(pad)
++                .drawingGroup()
++                .layerEffect(
++                    ShaderLibrary.liquidGlass(.float(side), .float(pad), .float(t)),
++                    maxSampleOffset: CGSize(width: 400, height: 400)
++                )
++        }
++        .frame(width: side, height: side)
++    }
++
++    private func picture(_ image: PlatformImage) -> Image {
++        #if os(iOS)
++        Image(uiImage: image)
++        #else
++        Image(nsImage: image)
++        #endif
++    }
++
++    private func reveal() async {
++        glassStart = nil
++        glass = nil
++        // Na troca feita pelo Automix quem aparece são as duas capas.
++        guard enabled, !reduceMotion, let controller, !controller.smartMixInProgress,
++              let entry = controller.current else { return }
++        var image = entry.artworkData.flatMap { PlatformImage(data: $0) }
++        if image == nil, let url = entry.thumbnailUrl {
++            image = await ArtworkCache.shared.load(SharedArtwork.sized(url, 800) ?? url)
++        }
++        guard !Task.isCancelled, let image else { return }
++        glass = image
++        glassStart = Date()
++        try? await Task.sleep(for: .seconds(Self.glassLength))
++        guard !Task.isCancelled else { return }
++        withAnimation(.easeOut(duration: 0.3)) { glassStart = nil }
++    }
++}
++
++/// A capa que sai e a que entra, lado a lado, acompanhando a mixagem.
++private struct MixPair: View {
++    let outgoing: QueueEntry
++    let incoming: QueueEntry
++    let progress: Double
++    let side: CGFloat
++
++    private func smooth(_ a: Double, _ b: Double) -> CGFloat {
++        let t = min(1, max(0, (progress - a) / (b - a)))
++        return CGFloat(t * t * (3 - 2 * t))
++    }
++
++    var body: some View {
++        // 0→15%: separa as duas. 80→100%: a próxima toma o centro.
++        let open = smooth(0, 0.15)
++        let close = smooth(0.8, 1)
++        let half: CGFloat = 0.485
++
++        ZStack {
++            cover(outgoing)
++                .scaleEffect(1 - (1 - half) * open)
++                .offset(x: -side * (0.255 * open + 0.3 * close))
++                .opacity(Double(1 - close))
++                .brightness(-0.25 * progress)
++
++            cover(incoming)
++                .scaleEffect(half + (1 - half) * close)
++                .offset(x: side * (0.255 + 0.5 * (1 - open)) * (1 - close))
++                .opacity(Double(open))
++
++            VStack(spacing: 6) {
++                HStack(spacing: side * 0.03) {
++                    title(outgoing)
++                    title(incoming)
++                }
++                ProgressView(value: progress)
++                    .tint(.white)
++                    .frame(width: side * 0.6)
++            }
++            .offset(y: side * 0.42)
++            .opacity(Double(open * (1 - close)))
++        }
++        .frame(width: side, height: side)
++        .animation(.linear(duration: 0.3), value: progress)
++    }
++
++    private func cover(_ entry: QueueEntry) -> some View {
++        ArtworkView(entry: entry, side: side)
++            .frame(width: side, height: side)
++            .clipShape(RoundedRectangle(cornerRadius: side * 0.07, style: .continuous))
++            .shadow(color: .black.opacity(0.35), radius: 16, y: 10)
++    }
++
++    private func title(_ entry: QueueEntry) -> some View {
++        Text(entry.title)
++            .font(.footnote.weight(.semibold))
++            .foregroundStyle(.white)
++            .lineLimit(1)
++            .frame(width: side * 0.47)
++    }
++}
+diff --git a/AppleApp/Sources/UI/NowPlaying/NowPlayingView+Stage.swift b/AppleApp/Sources/UI/NowPlaying/NowPlayingView+Stage.swift
+index 34d8b64..ff93d92 100644
+--- a/AppleApp/Sources/UI/NowPlaying/NowPlayingView+Stage.swift
++++ b/AppleApp/Sources/UI/NowPlaying/NowPlayingView+Stage.swift
+@@ -337,6 +337,7 @@ extension NowPlayingView {
+             .scaleEffect(max(size.width, size.height) / max(side, 1))
+             .frame(width: size.width, height: size.height)
+             .clipShape(.rect(cornerRadius: up ? 12 : 0, style: .continuous))
++            .modifier(ModCoverEffects(inset: 24, enabled: moves))
+         } else {
+             SleeveArt(
+                 entry: controller.current,
+@@ -348,6 +349,7 @@ extension NowPlayingView {
+                 size: size
+             )
+             .modifier(NextArtworkWarmer(next: controller.upNextEntry, side: side))
++            .modifier(ModCoverEffects(enabled: moves))
+         }
+     }
+ 
